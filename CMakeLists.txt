@@ -161,6 +161,11 @@ if(K31_CUDA)
   target_include_directories(test_k31 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
   target_compile_options(test_k31 PRIVATE -UNDEBUG)
   add_test(NAME k31_dsa_and_kv COMMAND test_k31)
+  add_test(NAME k31_reject_fixture_layout COMMAND test_k31
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/win93/config.json"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/win93" --layout)
+  set_tests_properties(k31_reject_fixture_layout PROPERTIES
+    PASS_REGULAR_EXPRESSION "expected K3.1 Pro with 93 layers, 896 experts")
 endif()
 k3_add_test(test_cache  tests/unit/test_cache.c)
 k3_add_test(test_st     tests/unit/test_st.c)

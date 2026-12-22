@@ -103,36 +103,67 @@ static void real_slice(const char *config, const char *dir)
 }
 
 /* Validate the bindings and every routed expert without loading tensor data. */
-static void check_layout(const char *config, const char *dir)
+static int check_layout(const char *config, const char *dir)
 {
     K3Cfg c;
     int fa[128];
     K3St st;
-    assert(k3_cfg_load_file(&c, fa, 128, config) && c.dsa_topk == 2048);
-    assert(k3_st_open(&st, dir) == 0);
-    assert(st.nshard == 96 && c.n_layers == 93 && c.n_experts == 896);
+    if (!k3_cfg_load_file(&c, fa, 128, config)) {
+        fprintf(stderr, "Cannot read K3.1 configuration from %s\n", config);
+        return 2;
+    }
+    if (c.dsa_topk != 2048 || c.n_layers != 93 || c.n_experts != 896) {
+        fprintf(stderr, "%s: expected K3.1 Pro with 93 layers, 896 experts and DSA top-k 2048. "
+                "Found %d layers, %d experts and top-k %d.\n",
+                config, c.n_layers, c.n_experts, c.dsa_topk);
+        return 2;
+    }
+    if (k3_st_open(&st, dir) != 0) {
+        fprintf(stderr, "Cannot read safetensors headers in %s. Check files and permissions.\n", dir);
+        return 2;
+    }
+    if (st.nshard != 96) {
+        fprintf(stderr, "Expected 96 K3.1 weight shards in %s, found %d.\n", dir, st.nshard);
+        goto invalid;
+    }
     int count = 0;
     int64_t total = 0, expert_bytes = 0;
     for (int l = 0; l < c.n_layers; ++l) {
         int64_t bytes = k3_bind_layer_bytes(&st, &c, l);
-        assert(bytes > 0);
+        if (bytes <= 0) {
+            fprintf(stderr, "Missing or invalid weights in layer %d.\n", l);
+            goto invalid;
+        }
         total += bytes;
         if (k3_is_dense(&c, l)) continue;
         for (int e = 0; e < c.n_experts; ++e) {
             K3ExpertRef ref;
-            assert(k3_expert_ref(&st, l, e, &ref) == 0);
-            assert(k3_expert_check_shape(&ref, c.latent, c.moe_inter) == 0);
+            if (k3_expert_ref(&st, l, e, &ref) != 0 ||
+                k3_expert_check_shape(&ref, c.latent, c.moe_inter) != 0) {
+                fprintf(stderr, "Invalid expert tensor in layer %d, expert %d.\n", l, e);
+                goto invalid;
+            }
             expert_bytes += ref.nbytes;
             ++count;
         }
     }
-    assert(count == 82432);
+    if (count != 82432) {
+        fprintf(stderr, "Expected 82432 routed experts, found %d.\n", count);
+        goto invalid;
+    }
     K3Trunk tr;
-    assert(k31_open_shards(&tr, &st, &c, 2500000000LL, 1) == 0);
+    if (k31_open_shards(&tr, &st, &c, 2500000000LL, 1) != 0) {
+        fprintf(stderr, "Could not open the K3.1 weight stream. Check SSD access and available RAM.\n");
+        goto invalid;
+    }
     printf("PASS %d headers, %d tensors, %d layers (%.3f GB bound), %d experts (%.3f GB)\n",
            st.nshard, st.nt, c.n_layers, total / 1e9, count, expert_bytes / 1e9);
     k3_trunk_close(&tr);
     k3_st_close(&st);
+    return 0;
+invalid:
+    k3_st_close(&st);
+    return 2;
 }
 
 #ifdef _WIN64
@@ -180,6 +211,7 @@ static void test_windows_kv(int before, int after)
 int main(int argc, char **argv)
 {
     omp_set_num_threads(12);
+    if (argc == 4 && !strcmp(argv[3], "--layout")) return check_layout(argv[1], argv[2]);
     test_selection();
 #ifdef _WIN64
     if (argc == 2 && !strcmp(argv[1], "--kv-stress")) {
@@ -188,8 +220,7 @@ int main(int argc, char **argv)
     }
     test_windows_kv(13, 37);
 #endif
-    if (argc == 4 && !strcmp(argv[3], "--layout")) check_layout(argv[1], argv[2]);
-    else if (argc == 3) real_slice(argv[1], argv[2]);
+    if (argc == 3) real_slice(argv[1], argv[2]);
     else if (argc != 1) return 2;
     return 0;
 }
