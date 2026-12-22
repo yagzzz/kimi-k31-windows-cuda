@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: direct shard streaming and CUDA layer cache. */
 /* k3_trunk.c - see k3_trunk.h for why the trunk is streamed rather than quantised. */
 #define _GNU_SOURCE            /* O_DIRECT */
 #define _POSIX_C_SOURCE 200809L
@@ -19,6 +20,10 @@
 #include "json.h"
 #include "k3_st.h"
 #include "k3_trunk.h"
+#ifdef K31_CUDA
+#include "k31_cuda.h"
+#endif
+
 
 static int k3_alloc_direct(void **out, size_t bytes);   /* defined below */
 
@@ -128,123 +133,8 @@ static int find_in_layer(void *ctx, const char *name,
     return -1;
 }
 
-int k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_bytes,
-                  int ring_want)
+static int allocate_slots(K3Trunk *tr, const K3Cfg *c, int64_t budget_bytes, int ring_want)
 {
-    memset(tr, 0, sizeof *tr);
-    /* memset leaves fd == 0, which is stdin. Every failure path below returns without
-     * opening the file, and a caller that then calls k3_trunk_close would close the
-     * process's stdin. -1 is the only safe "no file" value. */
-    tr->fd = -1;
-
-    char p[1024];
-    snprintf(p, sizeof p, "%s/trunk.json", dir);
-    size_t jn = 0;
-    char *txt = slurp(p, &jn);
-    if (!txt) { fprintf(stderr, "k3_trunk: cannot read %s\n", p); return -1; }
-    /* The parser arena backs every K3TrunkTensor.name, so it must outlive the whole
-     * K3Trunk. It is owned by the struct and freed in k3_trunk_close. */
-    char *arena = NULL;
-    jval *root = json_parse(txt, &arena);
-    tr->json_arena = arena;
-    if (!root) { fprintf(stderr, "k3_trunk: %s is not valid JSON\n", p); free(txt); return -1; }
-
-    jval *jl = json_get(root, "layers");
-    if (!jl || jl->t != J_ARR) { fprintf(stderr, "k3_trunk: no layers array\n"); goto bad; }
-    tr->n_layers = jl->len;
-    /* An empty layers array used to reach the ring sizing below, which reads
-     * lay[n_layers - 1] = lay[-1]. A trunk with no layers is not a trunk. */
-    if (tr->n_layers <= 0) { fprintf(stderr, "k3_trunk: no layers\n"); goto bad; }
-    tr->lay = (K3TrunkLayer *)calloc((size_t)tr->n_layers, sizeof(K3TrunkLayer));
-    if (!tr->lay) goto bad;
-
-    for (int i = 0; i < jl->len; i++) {
-        jval *e = jl->kids[i];
-        jval *v;
-        K3TrunkLayer *L = &tr->lay[i];
-        if ((v = json_get(e, "file_off")) && v->t == J_NUM) L->file_off = (int64_t)v->num;
-        if ((v = json_get(e, "nbytes"))   && v->t == J_NUM) L->nbytes   = (int64_t)v->num;
-        /* A hostile trunk.json can carry negative geometry. Negative file_off
-         * turns the pread offset backwards; negative nbytes skips the load
-         * loop entirely and hands uninitialized heap to the kernels. */
-        if (L->file_off < 0 || L->nbytes < 0) {
-            fprintf(stderr, "k3_trunk: layer %d has negative geometry\n", i);
-            goto bad;
-        }
-        jval *ts = json_get(e, "tensors");
-        if (!ts || ts->t != J_OBJ) { fprintf(stderr, "k3_trunk: layer %d has no tensors\n", i); goto bad; }
-        L->nt = ts->len;
-        L->t = (K3TrunkTensor *)calloc((size_t)L->nt, sizeof(K3TrunkTensor));
-        if (!L->t) goto bad;
-        for (int k = 0; k < ts->len; k++) {
-            K3TrunkTensor *t = &L->t[k];
-            /* Names are strdup'd: the parse tree is freed below, and every
-             * parser string is individually heap-owned (see json_free_tree),
-             * so aliasing a tree string would dangle at the first verify. */
-            t->name = ts->keys[k] ? strdup(ts->keys[k]) : NULL;
-            if (ts->keys[k] && !t->name) goto bad;
-            jval *o = ts->kids[k];
-            if ((v = json_get(o, "off"))    && v->t == J_NUM) t->off    = (int64_t)v->num;
-            if ((v = json_get(o, "nbytes")) && v->t == J_NUM) t->nbytes = (int64_t)v->num;
-            if ((v = json_get(o, "dtype"))  && v->t == J_STR) t->dtype  = dt_of(v->str);
-            /* The binder trusts these offsets into the layer run. A hostile
-             * manifest can point a tensor at bytes outside the run (or wrap
-             * off+nbytes around int64), handing kernels an arbitrary
-             * heap-adjacent read. Refuse at parse time, overflow-safe. */
-            if (t->off < 0 || t->nbytes < 0 || t->off > L->nbytes ||
-                t->nbytes > L->nbytes - t->off) {
-                fprintf(stderr, "k3_trunk: layer %d tensor '%s' escapes its run\n",
-                        i, t->name ? t->name : "?");
-                goto bad;
-            }
-        }
-    }
-    /* The trunk.json tree stays alive through the align lookup below; it is
-     * freed right after. Offsets/counts are already copied out and every
-     * tensor name was strdup'd above, so nothing retained dangles. */
-    free(txt);
-
-    snprintf(p, sizeof p, "%s/trunk.bin", dir);
-    /* O_DIRECT, because the trunk is the one thing the page cache CANNOT help with.
-     * Each streamed layer is read once per token and never reused before eviction, so
-     * buffering it only copies every byte twice and evicts whatever else the cgroup was
-     * holding. Measured under a 32 GB cap: buffered reads collapsed to 1,878 MB/s
-     * against 6,553 MB/s unconstrained.
-     *
-     * It requires offset, length and buffer all aligned. pack_trunk.py pads every run
-     * to 4096 and the slots come from posix_memalign. If the filesystem refuses
-     * O_DIRECT, fall back rather than fail: correctness does not depend on it. */
-    tr->direct = 1;
-    tr->fd = open(p, O_RDONLY | O_DIRECT);
-    if (tr->fd >= 0 && k3_set_direct(tr->fd) != 0)
-        tr->direct = 0;   /* Darwin refused F_NOCACHE: reads stay buffered but correct */
-    if (tr->fd < 0) {
-        tr->direct = 0;
-        tr->fd = open(p, O_RDONLY);
-    }
-    if (tr->fd < 0) {
-        fprintf(stderr, "k3_trunk: cannot open %s\n", p);
-        json_free_tree(root);
-        return -1;
-    }
-    {
-        jval *a = json_get(root, "align");
-        const int64_t want = (a && a->t == J_NUM) ? (int64_t)a->num : 0;
-        if (tr->direct && want != K3_TRUNK_ALIGN) {
-            /* A trunk packed before the alignment change cannot be read with O_DIRECT:
-             * its run offsets are arbitrary. Say so rather than fail every read. */
-            fprintf(stderr, "k3_trunk: trunk.json reports align %lld, expected %d; "
-                            "falling back to buffered reads (repack to enable O_DIRECT)\n",
-                    (long long)want, K3_TRUNK_ALIGN);
-            close(tr->fd);
-            tr->direct = 0;
-            tr->fd = open(p, O_RDONLY);
-            if (tr->fd < 0) { json_free_tree(root); return -1; }
-        }
-    }
-    /* Last use of the trunk.json tree was the align lookup above. */
-    json_free_tree(root);
-
     const size_t widen = k3_bind_widen_bytes(c);
     int64_t total = 0;
     for (int i = 0; i < tr->n_layers; i++) total += tr->lay[i].nbytes;
@@ -481,6 +371,182 @@ int k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_b
     printf("              deterministic hit rate %.1f%% (a cyclic scan defeats LRU, so "
            "a pinned SET is used instead)\n", 100.0 * npin / tr->n_layers);
     return 0;
+}
+
+/* The pinned K3.1 checkpoint has one contiguous dense run per layer.
+ * Read the enclosing sectors from its original shard. This avoids writing
+ * and maintaining another 109 GB copy of the same weights. */
+int k31_open_shards(K3Trunk *tr, const K3St *st, const K3Cfg *c,
+                    int64_t budget_bytes, int ring_want)
+{
+    memset(tr, 0, sizeof *tr);
+    tr->fd = -1;
+    tr->direct = 1;
+    tr->n_layers = c->n_layers;
+    tr->lay = calloc((size_t)c->n_layers, sizeof *tr->lay);
+    if (!tr->lay) return -1;
+    for (int i = 0; i < st->nt; ++i) {
+        const K3Tensor *t = &st->t[i];
+        if (strstr(t->name, ".experts.")) continue;
+        int layer, used = 0;
+        if (sscanf(t->name, "language_model.model.layers.%d.%n", &layer, &used) != 1 || !used)
+            continue;
+        if (layer < 0 || layer >= c->n_layers) goto fail;
+        K3TrunkLayer *l = &tr->lay[layer];
+        const int direct = st->dfd && st->dfd[t->shard] >= 0;
+        int fd = direct ? st->dfd[t->shard] : st->fd[t->shard];
+        if (!direct) tr->direct = 0;
+        if (l->nt && l->source_fd != fd) goto fail;
+        l->source_fd = fd;
+        l->buffered_fd = st->fd[t->shard];
+        if (!l->nt || t->off < l->file_off) l->file_off = t->off;
+        if (t->off + t->nbytes > l->payload_end) l->payload_end = t->off + t->nbytes;
+        K3TrunkTensor *items = realloc(l->t, (size_t)(l->nt + 1) * sizeof *items);
+        if (!items) goto fail;
+        l->t = items;
+        items[l->nt] = (K3TrunkTensor){strdup(t->name), t->off, t->nbytes, t->dtype};
+        if (!items[l->nt].name) goto fail;
+        l->nt++;
+    }
+    for (int i = 0; i < tr->n_layers; ++i) {
+        K3TrunkLayer *l = &tr->lay[i];
+        int64_t bytes = 0;
+        for (int k = 0; k < l->nt; ++k) bytes += l->t[k].nbytes;
+        if (!bytes || l->payload_end - l->file_off != bytes || bytes > (4LL << 30)) {
+            fprintf(stderr, "K3.1: invalid or fragmented layer %d\n", i);
+            goto fail;
+        }
+        l->file_off &= -4096LL;
+        l->payload_end -= l->file_off;
+        l->nbytes = (l->payload_end + 4095) & -4096LL;
+        for (int k = 0; k < l->nt; ++k) l->t[k].off -= l->file_off;
+    }
+    if (allocate_slots(tr, c, budget_bytes, ring_want) == 0) return 0;
+  fail:
+    k3_trunk_close(tr);
+    return -1;
+}
+
+int k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_bytes,
+                  int ring_want)
+{
+    memset(tr, 0, sizeof *tr);
+    /* memset leaves fd == 0, which is stdin. Every failure path below returns without
+     * opening the file, and a caller that then calls k3_trunk_close would close the
+     * process's stdin. -1 is the only safe "no file" value. */
+    tr->fd = -1;
+
+    char p[1024];
+    snprintf(p, sizeof p, "%s/trunk.json", dir);
+    size_t jn = 0;
+    char *txt = slurp(p, &jn);
+    if (!txt) { fprintf(stderr, "k3_trunk: cannot read %s\n", p); return -1; }
+    /* The parser arena backs every K3TrunkTensor.name, so it must outlive the whole
+     * K3Trunk. It is owned by the struct and freed in k3_trunk_close. */
+    char *arena = NULL;
+    jval *root = json_parse(txt, &arena);
+    tr->json_arena = arena;
+    if (!root) { fprintf(stderr, "k3_trunk: %s is not valid JSON\n", p); free(txt); return -1; }
+
+    jval *jl = json_get(root, "layers");
+    if (!jl || jl->t != J_ARR) { fprintf(stderr, "k3_trunk: no layers array\n"); goto bad; }
+    tr->n_layers = jl->len;
+    /* An empty layers array used to reach the ring sizing below, which reads
+     * lay[n_layers - 1] = lay[-1]. A trunk with no layers is not a trunk. */
+    if (tr->n_layers <= 0) { fprintf(stderr, "k3_trunk: no layers\n"); goto bad; }
+    tr->lay = (K3TrunkLayer *)calloc((size_t)tr->n_layers, sizeof(K3TrunkLayer));
+    if (!tr->lay) goto bad;
+
+    for (int i = 0; i < jl->len; i++) {
+        jval *e = jl->kids[i];
+        jval *v;
+        K3TrunkLayer *L = &tr->lay[i];
+        if ((v = json_get(e, "file_off")) && v->t == J_NUM) L->file_off = (int64_t)v->num;
+        if ((v = json_get(e, "nbytes"))   && v->t == J_NUM) L->nbytes   = (int64_t)v->num;
+        /* A hostile trunk.json can carry negative geometry. Negative file_off
+         * turns the pread offset backwards; negative nbytes skips the load
+         * loop entirely and hands uninitialized heap to the kernels. */
+        if (L->file_off < 0 || L->nbytes < 0) {
+            fprintf(stderr, "k3_trunk: layer %d has negative geometry\n", i);
+            goto bad;
+        }
+        jval *ts = json_get(e, "tensors");
+        if (!ts || ts->t != J_OBJ) { fprintf(stderr, "k3_trunk: layer %d has no tensors\n", i); goto bad; }
+        L->nt = ts->len;
+        L->t = (K3TrunkTensor *)calloc((size_t)L->nt, sizeof(K3TrunkTensor));
+        if (!L->t) goto bad;
+        for (int k = 0; k < ts->len; k++) {
+            K3TrunkTensor *t = &L->t[k];
+            /* Names are strdup'd: the parse tree is freed below, and every
+             * parser string is individually heap-owned (see json_free_tree),
+             * so aliasing a tree string would dangle at the first verify. */
+            t->name = ts->keys[k] ? strdup(ts->keys[k]) : NULL;
+            if (ts->keys[k] && !t->name) goto bad;
+            jval *o = ts->kids[k];
+            if ((v = json_get(o, "off"))    && v->t == J_NUM) t->off    = (int64_t)v->num;
+            if ((v = json_get(o, "nbytes")) && v->t == J_NUM) t->nbytes = (int64_t)v->num;
+            if ((v = json_get(o, "dtype"))  && v->t == J_STR) t->dtype  = dt_of(v->str);
+            /* The binder trusts these offsets into the layer run. A hostile
+             * manifest can point a tensor at bytes outside the run (or wrap
+             * off+nbytes around int64), handing kernels an arbitrary
+             * heap-adjacent read. Refuse at parse time, overflow-safe. */
+            if (t->off < 0 || t->nbytes < 0 || t->off > L->nbytes ||
+                t->nbytes > L->nbytes - t->off) {
+                fprintf(stderr, "k3_trunk: layer %d tensor '%s' escapes its run\n",
+                        i, t->name ? t->name : "?");
+                goto bad;
+            }
+        }
+    }
+    /* The trunk.json tree stays alive through the align lookup below; it is
+     * freed right after. Offsets/counts are already copied out and every
+     * tensor name was strdup'd above, so nothing retained dangles. */
+    free(txt);
+
+    snprintf(p, sizeof p, "%s/trunk.bin", dir);
+    /* O_DIRECT, because the trunk is the one thing the page cache CANNOT help with.
+     * Each streamed layer is read once per token and never reused before eviction, so
+     * buffering it only copies every byte twice and evicts whatever else the cgroup was
+     * holding. Measured under a 32 GB cap: buffered reads collapsed to 1,878 MB/s
+     * against 6,553 MB/s unconstrained.
+     *
+     * It requires offset, length and buffer all aligned. pack_trunk.py pads every run
+     * to 4096 and the slots come from posix_memalign. If the filesystem refuses
+     * O_DIRECT, fall back rather than fail: correctness does not depend on it. */
+    tr->direct = 1;
+    tr->fd = open(p, O_RDONLY | O_DIRECT);
+    if (tr->fd >= 0 && k3_set_direct(tr->fd) != 0)
+        tr->direct = 0;   /* Darwin refused F_NOCACHE: reads stay buffered but correct */
+    if (tr->fd < 0) {
+        tr->direct = 0;
+        tr->fd = open(p, O_RDONLY);
+    }
+    if (tr->fd < 0) {
+        fprintf(stderr, "k3_trunk: cannot open %s\n", p);
+        json_free_tree(root);
+        return -1;
+    }
+    {
+        jval *a = json_get(root, "align");
+        const int64_t want = (a && a->t == J_NUM) ? (int64_t)a->num : 0;
+        if (tr->direct && want != K3_TRUNK_ALIGN) {
+            /* A trunk packed before the alignment change cannot be read with O_DIRECT:
+             * its run offsets are arbitrary. Say so rather than fail every read. */
+            fprintf(stderr, "k3_trunk: trunk.json reports align %lld, expected %d; "
+                            "falling back to buffered reads (repack to enable O_DIRECT)\n",
+                    (long long)want, K3_TRUNK_ALIGN);
+            close(tr->fd);
+            tr->direct = 0;
+            tr->fd = open(p, O_RDONLY);
+            if (tr->fd < 0) { json_free_tree(root); return -1; }
+        }
+    }
+    /* Last use of the trunk.json tree was the align lookup above. */
+    json_free_tree(root);
+
+    if (allocate_slots(tr, c, budget_bytes, ring_want) == 0) return 0;
+    k3_trunk_close(tr);
+    return -1;
 bad:
     /* Every open failure must leave nothing behind: partial layer tables and
      * their strdup'd names are freed here, so a corrupt trunk.json fails the
@@ -519,6 +585,9 @@ void k3_trunk_close(K3Trunk *tr)
         pthread_mutex_destroy(&io->mu);
         free(io);
     }
+#ifdef K31_CUDA
+    k31_cuda_stop(tr);
+#endif
     if (tr->fd >= 0) close(tr->fd);
     if (tr->pin) { for (int i = 0; i < tr->npin; i++) k3_aligned_free(tr->pin[i]); free(tr->pin); }
     k3_aligned_free(tr->arena); free(tr->layer_of); free(tr->slot_of); free(tr->pin_of);
@@ -588,23 +657,36 @@ static int load_run_to(K3Trunk *tr, int L, unsigned char *dst,
     const K3TrunkLayer *lay = &tr->lay[L];
     const double t0 = now_s();
     const int64_t nb = lay->nbytes;
+#ifdef K31_CUDA
+    if (k31_cuda_restore(tr, L, dst, (size_t)nb)) {
+        *secs = 0;
+        *bytes = 0;
+        return 0;
+    }
+#endif
     const int nchunk = (int)((nb + K3_TRUNK_CHUNK - 1) / K3_TRUNK_CHUNK);
-    volatile int failed = 0;
+    int failed = 0;
 #ifdef _OPENMP
-#   pragma omp parallel for schedule(dynamic, 1)
+#   pragma omp parallel for schedule(dynamic, 1) reduction(|:failed)
 #endif
     for (int ci = 0; ci < nchunk; ci++) {
-        if (failed) continue;
         const int64_t base = (int64_t)ci * K3_TRUNK_CHUNK;
         const int64_t len = (nb - base < K3_TRUNK_CHUNK) ? nb - base : K3_TRUNK_CHUNK;
         int64_t got = 0;
         while (got < len) {
             int64_t want = len - got;
             if (want > K3_PREAD_MAX) want = K3_PREAD_MAX;
-            ssize_t r = pread(tr->fd, dst + base + got, (size_t)want,
+            ssize_t r = pread(tr->fd < 0 ? lay->source_fd : tr->fd, dst + base + got, (size_t)want,
                               (off_t)(lay->file_off + base + got));
+            if (r <= 0 && tr->fd < 0 && lay->source_fd != lay->buffered_fd)
+                r = pread(lay->buffered_fd, dst + base + got, (size_t)want,
+                          (off_t)(lay->file_off + base + got));
             if (r <= 0) { failed = 1; break; }
             got += r;
+            if (tr->fd < 0 && base + got >= lay->payload_end) {
+                memset(dst + base + got, 0, (size_t)(len - got));
+                break;
+            }
         }
     }
     if (failed) {
@@ -841,6 +923,9 @@ int k3_trunk_bind(K3Trunk *tr, const K3Cfg *c, int L, K3LayerBind *b)
     unsigned char *base = NULL;
     if (k3_trunk_fetch(tr, L, &base) != 0) return -1;
 
+#ifdef K31_CUDA
+    k31_cuda_bind(tr, L, base, (size_t)tr->lay[L].nbytes, tr->pin_of[L] >= 0);
+#endif
     Finder f; f.L = &tr->lay[L];
     K3MemSrc src; src.find = find_in_layer; src.ctx = &f;
     unsigned char *widen = base + (((tr->lay[L].nbytes + K3_TRUNK_ALIGN - 1)

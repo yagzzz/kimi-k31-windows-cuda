@@ -1,5 +1,10 @@
 # Contributing
 
+For the Windows backend, start with [the Windows test guide](docs/WINDOWS.md).
+Include the compiler, GPU, driver and exact test command in performance changes.
+Distinguish synthetic timings from a complete checkpoint run. Remove local paths,
+transcripts and private data before attaching logs.
+
 Real fixes and features from outside the project are credited in
 [CONTRIBUTORS.md](CONTRIBUTORS.md).
 

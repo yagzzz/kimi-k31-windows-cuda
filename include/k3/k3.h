@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: attention and cache layout for K3.1. */
 /* SPDX-License-Identifier: Apache-2.0 */
 /*
  * k3.h, Kimi K3 inference engine: public configuration and core types.
@@ -117,7 +118,13 @@ typedef struct {
      * layers are 3,7,11,...,87,91,92 and layers 91 and 92 are BOTH MLA. */
     int  n_full_attn;
     int *full_attn;        /* one-based layer indices */
+    int dsa_topk;  /* K3.1 indexer, zero for K3 */
 } K3Cfg;
+
+static inline int k3_rp_width(const K3Cfg *c)
+{
+    return c->qk_rope + (c->dsa_topk ? 128 : 0);
+}
 
 int  k3_is_mla(const K3Cfg *c, int layer);   /* layer is ZERO-based */
 int  k3_is_kda(const K3Cfg *c, int layer);
@@ -207,14 +214,16 @@ typedef struct {
     const void  *o, *g;                 /* g may be NULL when the gate is disabled */
     const float *q_a_norm, *kv_a_norm;  /* elementwise in k3_rmsnorm: stays fp32   */
     int          wdt;
+    const void *index_k, *index_q, *index_proj;
+    const float *index_norm, *index_bias;
 } K3MlaW;
 
 size_t k3_mla_scratch(const K3Cfg *c, int T);
 /* Scratch when a KV cache supplies the keys and values. cap is the cache capacity. */
 size_t k3_mla_scratch_cached(const K3Cfg *c, int T, int cap, int cached_mode);
 
-/* MLA with an optional KV cache. kvc is [cap][n_heads*(qk_nope+v_head)] and ropec is
- * [cap][qk_rope]; pass NULL for both to get the self-contained behaviour k3_mla has.
+/* MLA with an optional KV cache. kvc is [cap][n_heads*(qk_nope+v_head)] and ropec uses k3_rp_width(c) floats per position, including indexer keys.
+ * Pass NULL for both to get the self-contained behaviour k3_mla has.
  * See the definition for why the EXPANDED keys are cached rather than the latent. */
 void   k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
                      int T, float *scratch,

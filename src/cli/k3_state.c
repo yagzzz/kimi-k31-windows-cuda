@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: DSA key-cache dimensions. */
 /* k3_state.c - see k3_state.h. */
 #define _POSIX_C_SOURCE 200809L
 #include "k3_portable_io.h"   /* fsync() and rename() shims for MinGW; see the header */
@@ -16,7 +17,7 @@ void k3_state_fp(const K3Cfg *c, int32_t *fp)
 {
     fp[0] = c->hidden;      fp[1] = c->n_layers;  fp[2]  = c->vocab;
     fp[3] = c->kda_heads;   fp[4] = c->kda_head_dim; fp[5] = c->conv_k;
-    fp[6] = c->n_heads;     fp[7] = c->qk_nope;   fp[8]  = c->qk_rope;
+    fp[6] = c->n_heads;     fp[7] = c->qk_nope;   fp[8]  = k3_rp_width(c);
     fp[9] = c->v_head;      fp[10] = c->n_experts; fp[11] = c->topk;
 }
 
@@ -25,7 +26,7 @@ void k3_state_geom(const K3Cfg *c, int64_t *kper, int64_t *kvpp, int64_t *ropepp
     const int64_t P = (int64_t)c->kda_heads * c->kda_head_dim;
     *kper   = P * c->kda_head_dim + 3 * P * (c->conv_k - 1);
     *kvpp   = (int64_t)c->n_heads * (c->qk_nope + c->v_head);
-    *ropepp = c->qk_rope;
+    *ropepp = k3_rp_width(c);
 }
 
 /* The header as it is hashed: with the hash field itself zeroed. */

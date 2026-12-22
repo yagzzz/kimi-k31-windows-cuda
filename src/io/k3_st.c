@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: buffered retry after incomplete direct reads. */
 /* k3_st.c - safetensors reader for the real Kimi K3 checkpoint.
  *
  * WHY A HAND-WRITTEN SCANNER INSTEAD OF json.h
@@ -814,7 +815,18 @@ int64_t k3_st_read_aligned(const K3St *s, int shard, int64_t off, int64_t nbytes
         }
         got += r;
     }
-    return got >= pad + nbytes ? nbytes : (got > pad ? got - pad : 0);
+    if (got >= pad + nbytes) return nbytes;
+    /* Some Windows volumes accept unbuffered opens but reject reads at
+     * specific offsets. Retry only the payload, using the buffered handle. */
+    int64_t have = got > pad ? got - pad : 0;
+    while (have < nbytes) {
+        const int64_t req = nbytes - have < K3_PREAD_MAX ? nbytes - have : K3_PREAD_MAX;
+        ssize_t r = pread(s->fd[shard], (char *)buf + pad + have, (size_t)req,
+                          (off_t)(off + have));
+        if (r <= 0) break;
+        have += r;
+    }
+    return have;
 }
 
 int64_t k3_st_read(const K3St *s, const K3Tensor *t, void *buf)

@@ -26,6 +26,24 @@ k3trunk/
 /st_values.json
 /out/
 /results/
+/model/
+/.local/
+/model-path.txt
+/dist/
+*.part
+*.k3st
+*.jsonl
+.env
+.env.*
+.kimi.lock
+.verified-*
+kimi-benchmark*.json
+kimi-run-*
+*.pt
+*.pkl
+*.onnx
+*.zip
+*.dll
 
 # credentials
 hf_token*
@@ -60,3 +78,8 @@ venv/
 # confusing one to debug.
 !tests/fixtures/
 !tests/fixtures/**
+tests/fixtures/**/.env*
+tests/fixtures/**/*.pem
+tests/fixtures/**/*.exe
+tests/fixtures/**/*.dll
+tests/fixtures/**/*.jsonl

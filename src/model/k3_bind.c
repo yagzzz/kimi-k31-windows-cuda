@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: DSA tensor binding. */
 /* k3_bind.c - see k3_bind.h. */
 #define _POSIX_C_SOURCE 200809L
 
@@ -192,6 +193,13 @@ static void plan_layer(Plan *p, const K3Cfg *c, int L, K3LayerBind *b, int is_ml
              PRE "layers.%d.self_attn.kv_b_proj.weight", L);
         reqn(p, &b->mla.o,    H * (int64_t)c->n_heads * c->v_head,
              PRE "layers.%d.self_attn.o_proj.weight", L);
+        if (c->dsa_topk) {
+            reqn(p, &b->mla.index_k, 128 * H, PRE "layers.%d.self_attn.indexer.wk.weight", L);
+            reqn(p, &b->mla.index_q, 4096LL * c->q_lora, PRE "layers.%d.self_attn.indexer.wq_b.weight", L);
+            reqn(p, &b->mla.index_proj, 32 * H, PRE "layers.%d.self_attn.indexer.weights_proj.weight", L);
+            reqw(p, &b->mla.index_norm, 128, -1, PRE "layers.%d.self_attn.indexer.k_norm.weight", L);
+            reqw(p, &b->mla.index_bias, 128, -1, PRE "layers.%d.self_attn.indexer.k_norm.bias", L);
+        }
         if (c->mla_out_gate)
             reqn(p, &b->mla.g, (int64_t)c->n_heads * c->v_head * H,
                  PRE "layers.%d.self_attn.g_proj.weight", L);
@@ -319,6 +327,7 @@ size_t k3_bind_widen_bytes(const K3Cfg *c)
              + (size_t)c->q_lora + c->kv_lora   /* MLA q_a/kv_a layernorms             */
              + (size_t)c->latent                /* routed_expert_norm                  */
              + (size_t)c->n_experts * H;        /* router gate                          */
+    if (c->dsa_topk) n += 256;
     return n * sizeof(float) + 4096;       /* slack for per-tensor 8-byte alignment    */
 }
 

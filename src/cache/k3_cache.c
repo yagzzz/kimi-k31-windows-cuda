@@ -491,7 +491,7 @@ int k3_cache_init(K3Cache *c, const K3St *st, const K3Cfg *cfg, int64_t budget_b
     /* Page aligned so the arena can later be read into with O_DIRECT unchanged. */
     /* 2 MB aligned and hugepage-advised, for the same reason as the trunk arena: every
      * O_DIRECT expert read pins its destination pages, and a 17.55 MB slot on 4 KB pages
-     * is 4,284 pins per read, 1,472 reads per token. See k3_trunk.c:k3_alloc_direct.
+     * is 4,284 pins per read, 1,472 reads per token. See k3_alloc_direct in k3_trunk.c.
      * K3_NOHUGE=1 restores 4 KB so the two can be compared on one binary. */
     {
         const int huge = !getenv("K3_NOHUGE");

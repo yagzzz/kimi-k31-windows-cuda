@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: DSA attention and optional CUDA projection dispatch. */
 /* k3_ops.c - the numeric core of the Kimi K3 engine.
  *
  * Every routine here is gated on a JSON fixture under tests/fixtures/ops/, generated
@@ -28,6 +29,10 @@
  * wide; a float32 accumulator loses precision the reference comparisons can see.
  */
 #include "k3.h"
+#ifdef K31_CUDA
+#include "k31_cuda.h"
+#endif
+
 
 #include <math.h>
 #include <stdio.h>
@@ -318,6 +323,8 @@ void k3_matmul(float *y, const float *x, const float *W, int in, int out)
  * from x and caches nothing. Both paths must produce identical output; the op fixtures
  * gate the uncached path and tests/unit/k3_model.c gates them against each other.
  */
+#include "k31_dsa.h"
+
 void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
                    int T, float *scratch,
                    float *kvc, float *ropec, int cached, int cap)
@@ -349,7 +356,12 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
     float *rps  = kvs  + (kvc ? 0 : (size_t)T * H * kvd);   /* [T][qr] */
 
     #define K3_KV_AT(p)   (kvc   ? kvc   + (size_t)(p) * H * kvd : kvs + (size_t)(p) * H * kvd)
-    #define K3_ROPE_AT(p) (ropec ? ropec + (size_t)(p) * qr      : rps + (size_t)(p) * qr)
+    const int stride = k3_rp_width(c);
+    #define K3_ROPE_AT(p) ((ropec ? ropec : rps) + (size_t)(p) * stride)
+    const int sparse = c->dsa_topk && last >= c->dsa_topk;
+    unsigned char *mask = sparse ? malloc((size_t)last + 1) : NULL;
+    K31Rank *rank = sparse ? malloc(((size_t)last + 1) * sizeof *rank) : NULL;
+    if (sparse && (!mask || !rank)) k3_fatal_oom("DSA", ((size_t)last + 1) * (sizeof *rank + 1));
 
     /* ---- per-token projections ---- */
     for (int t = 0; t < T; t++) {
@@ -358,6 +370,8 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
         k3_mmw(ql, xt, w->q_a, w->wdt, E, c->q_lora);
         k3_rmsnorm(ql, ql, w->q_a_norm, c->q_lora, c->rms_eps);
         k3_mmw(q + (size_t)t * H * qh, ql, w->q_b, w->wdt, c->q_lora, H * qh);
+
+        if (c->dsa_topk) k31_key(K3_ROPE_AT(p) + qr, xt, w, E);
 
         /* ONE projection emits the compressed latent AND the shared rope slot */
         k3_mmw(ct, xt, w->kv_a, w->wdt, E, kvw);
@@ -380,6 +394,13 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
      * H * (last+1) scratch term in k3_mla_scratch_cached pays for. */
     for (int t = 0; t < T; t++) {
         const int p = cached + t;
+        const int filter = sparse && p >= c->dsa_topk;
+        if (filter) {
+            const float *xt = x + (size_t)t * E;
+            k3_mmw(ql, xt, w->q_a, w->wdt, E, c->q_lora);
+            k3_rmsnorm(ql, ql, w->q_a_norm, c->q_lora, c->rms_eps);
+            k31_select(mask, rank, K3_ROPE_AT(0) + qr, p + 1, ql, xt, c, w);
+        }
 #ifdef _OPENMP
 #       pragma omp parallel for schedule(static)
 #endif
@@ -388,6 +409,7 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
             float *sch = sc + (size_t)h * (last + 1);     /* this head's scores only */
             float m = -INFINITY;
             for (int s = 0; s <= p; s++) {                 /* causal: s <= p */
+                if (filter && !mask[s]) { sch[s] = -INFINITY; continue; }
                 const float *ks = K3_KV_AT(s) + (size_t)h * kvd;
                 const float *kr = K3_ROPE_AT(s);           /* shared slot */
                 double d = 0.0;
@@ -419,6 +441,8 @@ void k3_mla_cached(float *out, const float *x, const K3MlaW *w, const K3Cfg *c,
         }
         k3_mmw(out + (size_t)t * E, acc, w->o, w->wdt, H * vh, E);
     }
+    free(mask);
+    free(rank);
     #undef K3_KV_AT
     #undef K3_ROPE_AT
 }
@@ -539,7 +563,7 @@ size_t k3_mla_scratch_cached(const K3Cfg *c, int T, int cap, int cached_mode)
              + (size_t)c->q_lora
              + (size_t)2 * H * vh                      /* acc, gbuf    */
              + (size_t)H * (cap > T ? cap : T);        /* scores, a row per head */
-    if (!cached_mode) n += (size_t)T * H * kvd + (size_t)T * c->qk_rope;
+    if (!cached_mode) n += (size_t)T * H * kvd + (size_t)T * k3_rp_width(c);
     return n;
 }
 
@@ -1121,6 +1145,9 @@ static const float K3_E2M1[16] = {
  */
 void k3_matmul_bf16(float *y, const float *x, const uint16_t *W, int in, int out)
 {
+#ifdef K31_CUDA
+    if (k31_cuda_multiply(y, x, W, in, out)) return;
+#endif
 #ifdef _OPENMP
 #pragma omp parallel for schedule(static) if (out > 64)
 #endif

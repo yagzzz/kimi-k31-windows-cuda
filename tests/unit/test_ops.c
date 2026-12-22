@@ -633,15 +633,15 @@ static void t_kda_layer(const char *dir, const char *file)
  * reset at a block boundary. layer_kda is index 1 (not a boundary, so the running
  * residual survives); layer_mla is index 3 (also not a boundary here, block size 3
  * means boundaries are 0,3,6,9,12 -- so index 3 IS one). Between them both paths run. */
-static float *pack_experts(jval *r, const char *fmt, int n, size_t per)
+static float *pack_experts(jval *r, int projection, int n, size_t per)
 {
     float *W = (float *)malloc(per * n * sizeof(float));
     if (!W) return NULL;
     for (int e = 0; e < n; e++) {
         char key[80]; int d;
-        snprintf(key, sizeof key, fmt, e);
+        snprintf(key, sizeof key, "mlp_experts_%d_w%d_weight", e, projection);
         float *a = arr(r, key, &d);
-        if (!a) { free(W); return NULL; }
+        if (!a || d < 0 || (size_t)d != per) { free(a); free(W); return NULL; }
         memcpy(W + (size_t)e * per, a, per * sizeof(float));
         free(a);
     }
@@ -722,9 +722,9 @@ static void t_layer(const char *dir, const char *file)
     ow.sh1 = arr(r,"mlp_shared_w1_weight",&d);
     ow.sh3 = arr(r,"mlp_shared_w3_weight",&d);
     ow.sh2 = arr(r,"mlp_shared_w2_weight",&d);
-    ow.w1 = pack_experts(r,"mlp_experts_%d_w1_weight",c.n_experts,(size_t)c.moe_inter*c.latent);
-    ow.w3 = pack_experts(r,"mlp_experts_%d_w3_weight",c.n_experts,(size_t)c.moe_inter*c.latent);
-    ow.w2 = pack_experts(r,"mlp_experts_%d_w2_weight",c.n_experts,(size_t)c.latent*c.moe_inter);
+    ow.w1 = pack_experts(r,1,c.n_experts,(size_t)c.moe_inter*c.latent);
+    ow.w3 = pack_experts(r,3,c.n_experts,(size_t)c.moe_inter*c.latent);
+    ow.w2 = pack_experts(r,2,c.n_experts,(size_t)c.latent*c.moe_inter);
     lw.moe = &ow;
 
     if (x && eo && bri && ow.w1 && ow.w2 && ow.w3 && lw.in_norm) {

@@ -25,6 +25,7 @@ endif()
 # -march=native gives a real speedup on the expert matmuls but produces a binary tied to
 # the build machine. Off by default so a packaged build is portable.
 option(K3_NATIVE_ARCH "Optimise for the building CPU (-march/-mcpu=native)" OFF)
+option(K31_CUDA "Enable the Windows x64 CUDA driver backend" OFF)
 option(K3_SANITIZE    "Build with ASan + UBSan"                        OFF)
 
 find_package(Threads REQUIRED)
@@ -111,6 +112,17 @@ target_include_directories(k3 PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/tokenizer)
 
 target_link_libraries(k3 PUBLIC k3_flags m Threads::Threads)
+if(MINGW)
+  target_compile_definitions(k3_flags INTERFACE _FILE_OFFSET_BITS=64)
+  target_link_libraries(k3 PUBLIC psapi)
+endif()
+if(K31_CUDA)
+  if(NOT MINGW OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT K3_OPENMP_TARGET)
+    message(FATAL_ERROR "K31_CUDA requires Windows x64, MinGW-w64 and OpenMP")
+  endif()
+  target_sources(k3 PRIVATE src/core/k31_cuda.c)
+  target_compile_definitions(k3 PUBLIC K31_CUDA)
+endif()
 if(K3_OPENMP_TARGET)
   target_link_libraries(k3 PUBLIC ${K3_OPENMP_TARGET})
 endif()
@@ -144,6 +156,12 @@ function(k3_add_test name src)
 endfunction()
 
 k3_add_test(test_ops    tests/unit/test_ops.c)
+if(K31_CUDA)
+  k3_add_test(test_k31 tests/unit/test_k31.c)
+  target_include_directories(test_k31 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cli)
+  target_compile_options(test_k31 PRIVATE -UNDEBUG)
+  add_test(NAME k31_dsa_and_kv COMMAND test_k31)
+endif()
 k3_add_test(test_cache  tests/unit/test_cache.c)
 k3_add_test(test_st     tests/unit/test_st.c)
 k3_add_test(test_model_stream tests/unit/test_model_stream.c)
@@ -184,7 +202,12 @@ add_test(NAME cache      COMMAND test_cache ${FIX}/cache)
 # The fixture's experts are a few KB, so the default 1 MiB chunk never splits a read and
 # the chunked path would ship untested. A 4 KiB chunk splits nineteen of the 24.
 add_test(NAME cache_split_reads COMMAND test_cache ${FIX}/cache)
-set_tests_properties(cache_split_reads PROPERTIES ENVIRONMENT "K3_EXPERT_CHUNK=4096")
+# Both cache modes create and remove the same trace filename. Isolate the
+# split-read test so parallel CTest runs cannot remove each other's output.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cache-split")
+set_tests_properties(cache_split_reads PROPERTIES
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cache-split"
+  ENVIRONMENT "K3_EXPERT_CHUNK=4096")
 add_test(NAME config     COMMAND test_cfg   fixture ${FIX}/ref_k3.json)
 add_test(NAME interrupt   COMMAND test_cancel)
 add_test(NAME memory_probe COMMAND test_sysmem)
@@ -228,7 +251,7 @@ add_test(NAME ultra_cli_contract
 # --layers. Same expectations as the "partial download contract" block in `make
 # test`. find_program rather than find_package: python3 drives only this test,
 # and a missing interpreter must fail this test, never the configure step.
-find_program(K3_PYTHON python3)
+find_program(K3_PYTHON NAMES python3 python py)
 if(K3_PYTHON)
   add_test(NAME cli_trace_equivalence
            COMMAND ${CMAKE_COMMAND} -E env "K3_TEST_BIN=$<TARGET_FILE:k3_cli>"

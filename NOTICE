@@ -1,6 +1,11 @@
 kimi-k3-in-c
 Copyright 2026 the kimi-k3-in-c authors
 
+Local Windows adaptation of FareedKhan-dev/kimi-k3-in-c at b26ee8231bfa4390545ef2aec3576fd834b92ba7.
+Changes include K3.1 DSA, direct shard streaming, GPU caching and BF16 CUDA kernels,
+memory planning, console, verification, build and test tooling. See KULLANIM.md.
+The win93 fixture has synthetic random data. No trained Kimi weights are included.
+
 This product includes software developed as part of this project, licensed under the
 Apache License, Version 2.0.
 

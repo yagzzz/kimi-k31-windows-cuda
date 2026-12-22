@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: console streaming, CUDA startup, memory planning and direct shard support. */
 /* k3_run.c - run the REAL Kimi K3, all 93 layers, from the released checkpoint.
  *
  * WHAT THIS IS
@@ -71,6 +72,12 @@
 #include "k3_trunk.h"
 #include "k3_tok.h"   /* text in/out; the --ids path never touches it */
 #include "k3_chat.h"
+#include "k31_console.h"
+#include "k31_pages.h"
+#ifdef K31_CUDA
+#include "k31_cuda.h"
+#endif
+
 #include "k3_prefix.h"
 #include "k3_sampler.h"
 #include "k3_cfg.h"   /* read the checkpoint's own config rather than assuming it */
@@ -144,11 +151,25 @@ static int real_cfg(K3Cfg *c, int *fa, int fa_max,
 static int argmax_(const float *v, int n)
 { int b = 0; for (int i = 1; i < n; i++) if (v[i] > v[b]) b = i; return b; }
 
-static void json_string(FILE *f, const char *s)
+static void json_string(FILE *f, const char *s, size_t len)
 {
     if (!s) { fputs("null", f); return; }
     fputc('"', f);
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    const unsigned char *end = (const unsigned char *)s + len;
+    for (const unsigned char *p = (const unsigned char *)s; p < end; p++) {
+        /* A short benchmark can stop halfway through a UTF-8 character.
+         * Preserve token IDs and keep the text field valid for JSON readers. */
+        if (*p >= 0x80) {
+            int width = *p < 0xc2 ? 0 : *p < 0xe0 ? 2 : *p < 0xf0 ? 3 : *p <= 0xf4 ? 4 : 0;
+            int valid = width && end - p >= width;
+            for (int j = 1; valid && j < width; ++j) valid = (p[j] & 0xc0) == 0x80;
+            if (valid && ((*p == 0xe0 && p[1] < 0xa0) || (*p == 0xed && p[1] >= 0xa0) ||
+                          (*p == 0xf0 && p[1] < 0x90) || (*p == 0xf4 && p[1] >= 0x90)))
+                valid = 0;
+            if (valid) { fwrite(p, 1, width, f); p += width - 1; }
+            else fputs("\\ufffd", f);
+            continue;
+        }
         switch (*p) {
         case '"': fputs("\\\"", f); break;
         case '\\': fputs("\\\\", f); break;
@@ -269,6 +290,11 @@ static void usage(FILE *f)
 "  --ids 1,2,3           raw token ids; the reproducible channel used by the tests\n"
 "\n"
 "memory:\n"
+"  --stream-shards       read layers directly from contiguous safetensors ranges\n"
+#ifdef K31_CUDA
+"  --cuda-test           compare CPU and sm_86 without weights (standalone)\n"
+"  K31_GPU=1             enable the CUDA layer cache in streaming mode\n"
+#endif
 "  --preset NAME         auto | ultra | laptop | desktop | workstation | server | max\n"
 "                        auto sizes both budgets from this machine's free RAM,\n"
 "                        trunk-first; also spelled --trunk-gb auto\n"
@@ -489,6 +515,9 @@ typedef struct {
     /* Incremental decode state. Only MLA layers need a KV cache, so the 24 of them are
      * numbered densely rather than indexing all 93 and wasting 74% of the allocation. */
     float       *kvc, *ropec;
+#if defined(_WIN64)
+    K31Pages     pages;      /* stable strides for incremental chat only */
+#endif
     int         *mla_slot;   /* [n_layers] -> dense MLA index, or -1 */
     int          n_mla, kv_cap, cached;
     int          draft_mode;   /* 1 for the hybrid draft: cache-only expert routing */
@@ -537,7 +566,20 @@ static int forward(Weights *w, const K3Cfg *c, K3Cache *cache, const int *ids, i
     }
     w->layers_completed = 0;
     int nb = 0;
+#ifdef _WIN32
+    const int report = getenv("K31_LIVE") && !strcmp(getenv("K31_LIVE"), "1");
+    double next_report = 0;
+#endif
     for (int L = 0; L < w->n_bound; L++) {
+#ifdef _WIN32
+        if (report && now_s() >= next_report) {
+            char title[150];
+            snprintf(title, sizeof title, "Kimi K3.1 | %d token | Katman %d/%d",
+                     w->cached + T, L + 1, w->n_bound);
+            SetConsoleTitleA(title);
+            next_report = now_s() + 1.0;
+        }
+#endif
         /* Streaming: bring this layer in, and hint the next one so its read overlaps
          * this layer's arithmetic. The order is fixed 0..92 every token, so the hint is
          * never wrong. */
@@ -567,8 +609,14 @@ static int forward(Weights *w, const K3Cfg *c, K3Cache *cache, const int *ids, i
             memset(layer_state, 0, kper * sizeof(float));
         const long drops_before = k3_expert_drops;
         if (w->kvc && w->mla_slot[L] >= 0) {
-            const size_t kvper = (size_t)w->kv_cap * c->n_heads * (c->qk_nope + c->v_head);
-            const size_t rpper = (size_t)w->kv_cap * c->qk_rope;
+            size_t kvper = (size_t)w->kv_cap * c->n_heads * (c->qk_nope + c->v_head);
+            size_t rpper = (size_t)w->kv_cap * k3_rp_width(c);
+#if defined(_WIN64)
+            if (w->pages.base) {
+                kvper = w->pages.stride[0];
+                rpper = w->pages.stride[1];
+            }
+#endif
             const int mi = w->mla_slot[L];
             k3_decoder_layer_inc(h, br, &nb, &w->lay[L].lay, c, L, T,
                                  layer_state, scratch,
@@ -639,6 +687,11 @@ static int chat_read_line(char **out)
 {
     char *line = NULL; size_t cap = 0;
     printf("user> "); fflush(stdout);
+#ifdef _WIN32
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(input, &mode)) return k31_console_read(input, out);
+#endif
     if (getline(&line, &cap, stdin) < 0) { free(line); return 0; }
     size_t n = strlen(line);
     while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
@@ -665,15 +718,56 @@ static int chat_render_ids(Tok *tok, const K3ChatHistory *history, const K3ChatO
     *ids_out = ids; *n_out = n; return 0;
 }
 
+static size_t chat_scratch(const K3Cfg *c, int want)
+{
+    size_t normal = k3_layer_scratch(c, want);
+    size_t inc = k3_mla_scratch_cached(c, want, want, 1);
+    return normal > inc ? normal : inc;
+}
+
+static size_t chat_transient_bytes(const K3Cfg *c, int want, int maxb)
+{
+    return (chat_scratch(c, want) + (size_t)want * c->hidden * (maxb + 1)) * sizeof(float)
+           + ((size_t)want + 8) * sizeof(int);
+}
+
 static int chat_resize(int want, int *tmax, int nl, int maxb, size_t kper,
                        Weights *w, const K3Cfg *c,
                        float **h, float **br, float **sc, int **seq)
 {
-    if (want <= *tmax) return 0;
+    if (want == *tmax) return 0;
+    if (want < *tmax) {
+#if defined(_WIN64)
+        if (!w->pages.base || w->cached) return 0;
+#else
+        return 0;
+#endif
+    }
     const int E = c->hidden;
-    size_t sc_need = k3_layer_scratch(c, want);
-    size_t inc_need = k3_mla_scratch_cached(c, want, want, 1);
-    if (inc_need > sc_need) sc_need = inc_need;
+    size_t sc_need = chat_scratch(c, want);
+#if defined(_WIN64)
+    if (w->pages.base) {
+        /* Only the recurrent state, KV and prefix survive a turn. Release
+         * disposable buffers before resizing to avoid a second copy. */
+        free(*h); free(*br); free(*sc); free(*seq);
+        *h = *br = *sc = NULL;
+        *seq = NULL;
+        if (!k31_pages_resize(&w->pages, want)) {
+            fprintf(stderr, "chat: Windows KV allocation failed for %d positions\n", want);
+            return -1;
+        }
+        *h = malloc((size_t)want * E * sizeof(float));
+        *br = malloc((size_t)want * maxb * E * sizeof(float));
+        *sc = malloc(sc_need * sizeof(float));
+        *seq = malloc(((size_t)want + 8) * sizeof(int));
+        if (!*h || !*br || !*sc || !*seq) {
+            fprintf(stderr, "chat: workspace allocation failed for %d positions\n", want);
+            return -1;
+        }
+        w->kv_cap = *tmax = want;
+        return 0;
+    }
+#endif
     float *nh = (float *)malloc((size_t)want * E * sizeof(*nh));
     float *nb = (float *)malloc((size_t)want * maxb * E * sizeof(*nb));
     float *ns = (float *)malloc(sc_need * sizeof(*ns));
@@ -681,7 +775,7 @@ static int chat_resize(int want, int *tmax, int nl, int maxb, size_t kper,
     float *nk = NULL, *nr = NULL;
     const size_t kvrow = (size_t)c->n_heads * (c->qk_nope + c->v_head);
     const size_t kvper = (size_t)want * kvrow;
-    const size_t rpper = (size_t)want * c->qk_rope;
+    const size_t rpper = (size_t)want * k3_rp_width(c);
     if (w->kvc) {
         nk = (float *)calloc(kvper * (size_t)w->n_mla, sizeof(*nk));
         nr = (float *)calloc(rpper * (size_t)w->n_mla, sizeof(*nr));
@@ -697,13 +791,13 @@ static int chat_resize(int want, int *tmax, int nl, int maxb, size_t kper,
          * reuses. Rows are [pos][H][kvd] per MLA layer, so the per-layer stride changes
          * with the capacity and the copy is one memcpy per layer, not one for the lot. */
         const size_t old_kv = (size_t)w->kv_cap * kvrow;
-        const size_t old_rp = (size_t)w->kv_cap * c->qk_rope;
+        const size_t old_rp = (size_t)w->kv_cap * k3_rp_width(c);
         const size_t keep = (size_t)(w->cached > 0 ? w->cached : 0);
         for (int mi = 0; mi < w->n_mla; mi++) {
             memcpy(nk + (size_t)mi * kvper, w->kvc + (size_t)mi * old_kv,
                    keep * kvrow * sizeof(*nk));
             memcpy(nr + (size_t)mi * rpper, w->ropec + (size_t)mi * old_rp,
-                   keep * (size_t)c->qk_rope * sizeof(*nr));
+                   keep * (size_t)k3_rp_width(c) * sizeof(*nr));
         }
         free(w->kvc); free(w->ropec); w->kvc = nk; w->ropec = nr; w->kv_cap = want;
     }
@@ -729,23 +823,30 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
             fprintf(stderr, "chat: rendered transcript is %d tokens; current engine limit is %d prompt + %d generation tokens\n", np, K3_MAX_PROMPT, K3_MAX_GEN);
             return 1;
         }
-        if (incremental) {
-            const double kv_need = (double)need * K3_KV_BYTES_PER_POS;
+        if (incremental && need > *tmax) {
+            double grow = (double)need * w->n_mla *
+                (c->n_heads * (c->qk_nope + c->v_head) + k3_rp_width(c)) * sizeof(float)
+                + chat_transient_bytes(c, need, maxb);
+#if defined(_WIN64)
+            if (w->pages.base)
+                grow = (double)(k31_pages_bytes(&w->pages, need) - k31_pages_bytes(&w->pages, *tmax))
+                       + (double)chat_transient_bytes(c, need, maxb)
+                       - (double)chat_transient_bytes(c, *tmax, maxb);
+#endif
             K3MemAvail mp;
             const double avail = mem_available_bytes(&mp);
             if (mp.malformed) return 1;
-            if (mp.known && kv_need > avail * 0.9) {
+            if (mp.known && grow > avail * 0.9) {
                 char kb[32], ab[32];
-                human(kv_need, kb, sizeof kb); human(avail, ab, sizeof ab);
-                fprintf(stderr, "chat: KV cache for %d positions needs %s, but only %s is available; history was preserved\n", need, kb, ab);
+                human(grow, kb, sizeof kb); human(avail, ab, sizeof ab);
+                fprintf(stderr, "chat: KV cache and workspace for %d positions require %s extra, %s available; history preserved\n", need, kb, ab);
                 return 1;
             }
         }
         {
             const int old_tmax = *tmax;
             if (chat_resize(need, tmax, nl, maxb, kper, w, c, h, br, sc, seq) != 0) return 1;
-            /* The KV cache grew by copying its cached positions (chat_resize), so the
-             * record grows with it. If the record cannot be preserved it is dropped and
+            /* Keep the prefix record in step with the capacity. On failure it is dropped and
              * this turn re-prefills; reuse is an optimisation, never a reason to fail. */
             if (*tmax != old_tmax && incremental) (void)k3_prefix_grow(pf, *tmax, w->cached);
         }
@@ -758,12 +859,12 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
         int base = incremental ? k3_prefix_reuse(pf, prompt, np) : 0;
         if (base > 0 && base != w->cached) base = 0;
         if (base == 0) {
-            memset(ks, 0, kper * (size_t)nl * sizeof(*ks));
+            /* Non-incremental forward clears its own state, which can be a
+             * single shared layer in ultra-low-memory mode. */
+            if (incremental) memset(ks, 0, kper * (size_t)nl * sizeof(*ks));
             if (incremental) {
-                const size_t kvper = (size_t)w->kv_cap * c->n_heads * (c->qk_nope + c->v_head);
-                const size_t rpper = (size_t)w->kv_cap * c->qk_rope;
-                memset(w->kvc, 0, kvper * (size_t)w->n_mla * sizeof(*w->kvc));
-                memset(w->ropec, 0, rpper * (size_t)w->n_mla * sizeof(*w->ropec));
+                /* cached=0 makes every previous KV row unreachable. MLA writes
+                 * the complete new prefix before attention reads any row. */
                 k3_prefix_clear(pf);
             }
             w->cached = 0;
@@ -774,6 +875,12 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
         int T = np, nraw = 0, frc = 0;
         K3Sampler sampler; k3_sampler_init(&sampler, temperature, top_p, top_k, seed, (uint64_t)(turn + 1));
         const double t_turn0 = now_s();
+        K31Console stream = {0};
+        int live = getenv("K31_LIVE") && !strcmp(getenv("K31_LIVE"), "1");
+        if (live) {
+            printf("%s", opts->thinking ? "Dusunme> " : "Kimi> ");
+            fflush(stdout);
+        }
         while (nraw < gen) {
             if (incremental) {
                 /* Record ids WHERE THEY ARE FED (k3_prefix.h): the record, not the
@@ -799,23 +906,26 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
              * runs at (a minute or two per token), a REPL that prints nothing until the
              * turn is complete is indistinguishable from a hung one, and a turn cut off
              * by --gen or a timeout would otherwise leave no record of how far it got. */
-            fprintf(stderr, "chat: token %d/%d id %d (%.0f s)\n", nraw, gen, next, now_s() - t_turn0);
+            if (live) k31_console_token(&stream, tok, tmpl, next);
+            else fprintf(stderr, "chat: token %d/%d id %d (%.0f s)\n", nraw, gen, next, now_s() - t_turn0);
             if (next == tmpl->eom_id || next == tmpl->eos_id) {
-                printf("chat: turn ended by %s (%d)\n", next == tmpl->eom_id ? "<|end_of_msg|>" : "[EOS]", next);
+                if (!live) printf("chat: turn ended by %s (%d)\n", next == tmpl->eom_id ? "<|end_of_msg|>" : "[EOS]", next);
                 break;
             }
         }
         k3_sampler_free(&sampler);
-        if (frc || (nraw == gen && outtok[nraw - 1] != tmpl->eom_id && outtok[nraw - 1] != tmpl->eos_id)) {
+        if (live) printf("\n%d token / %.1f s\n", nraw, now_s() - t_turn0);
+        if (frc) return 1;
+        if (nraw == gen && outtok[nraw - 1] != tmpl->eom_id && outtok[nraw - 1] != tmpl->eos_id) {
             fprintf(stderr, "chat: assistant did not complete an official turn within --gen %d; transcript is preserved\n", gen);
-            return 1;
+            return live ? 5 : 1;
         }
         K3ChatMessage assistant;
         if (k3_chat_parse_assistant_opts(tok, tmpl, opts, outtok, nraw, &assistant, err, sizeof err) != 0) {
             fprintf(stderr, "chat: malformed assistant turn: %s\n", err); return 1;
         }
-        if (assistant.reasoning_content) printf("<think>%s</think>\n", assistant.reasoning_content);
-        printf("<response>%s</response>\n", assistant.content);
+        if (!live && assistant.reasoning_content) printf("<think>%s</think>\n", assistant.reasoning_content);
+        if (!live) printf("<response>%s</response>\n", assistant.content);
         if (k3_chat_history_add(history, K3_CHAT_ASSISTANT, assistant.content,
                                 assistant.reasoning_content, err, sizeof err) != 0) {
             fprintf(stderr, "chat: %s\n", err); k3_chat_message_free(&assistant); return 1;
@@ -835,6 +945,9 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
                     fprintf(stderr, "chat: %s\n", err); free(line); return 1;
                 }
                 if (history_path && k3_chat_history_save(history, history_path, err, sizeof err)) { fprintf(stderr, "chat: %s\n", err); return 1; }
+                k3_prefix_clear(pf);
+                w->cached = 0;
+                turn = 0;
                 printf("chat reset\n"); free(line); continue;
             }
             if (!*line) { free(line); continue; }
@@ -883,6 +996,9 @@ static int parse_double_strict(const char *s, double *out)
 
 int main(int argc, char **argv)
 {
+#ifdef K31_CUDA
+    if (argc == 2 && !strcmp(argv[1], "--cuda-test")) return k31_cuda_test();
+#endif
     /* Informational flags are answered before anything else, because they must work
      * without a model directory, `k3 --help` on a machine with no checkpoint is the
      * first thing most people type. */
@@ -1005,6 +1121,7 @@ int main(int argc, char **argv)
             i++;
         }
         else if (!strcmp(argv[i], "--out") && i + 1 < argc) { outp = argv[++i]; out_set = 1; }
+        else if (!strcmp(argv[i], "--stream-shards")) trunk_dir = "@shards";
         else if (!strcmp(argv[i], "--trunk") && i + 1 < argc) trunk_dir = argv[++i];
         else if (!strcmp(argv[i], "--tf-check")) tf_check = 1;
         else if (!strcmp(argv[i], "--load-state") && i + 1 < argc) load_state = argv[++i];
@@ -1445,7 +1562,12 @@ int main(int argc, char **argv)
      * than letting a long prompt get 40 minutes into a run and then be OOM-killed. Only
      * incremental decode allocates the KV cache; full recompute carries no cache. */
     if (incremental) {
-        const double kv_need = (double)(np + gen + 1) * K3_KV_BYTES_PER_POS;
+        int mla_count = 0;
+        for (int L = 0; L < c.n_layers && (want_layers <= 0 || L < want_layers); ++L)
+            if (k3_is_mla(&c, L)) ++mla_count;
+        const double per_position = (double)mla_count *
+            ((double)c.n_heads * (c.qk_nope + c.v_head) + k3_rp_width(&c)) * sizeof(float);
+        const double kv_need = (double)(np + gen + 1) * per_position;
         K3MemAvail mp;
         const double avail   = mem_available_bytes(&mp);
         if (mp.malformed) return 2;
@@ -1453,13 +1575,12 @@ int main(int argc, char **argv)
         human(kv_need, kb, sizeof kb);
         human(avail, ab, sizeof ab);
         printf("  KV cache : %s for %d positions (%.2f MB/position)\n",
-               kb, np + gen + 1, K3_KV_BYTES_PER_POS / 1e6);
-        if (mp.known && kv_need > avail * 0.9) {
+               kb, np + gen + 1, per_position / 1e6);
+        if (mp.known && (avail <= 0 || kv_need > avail * 0.9)) {
             fprintf(stderr,
                 "\nREFUSING: the KV cache for %d positions needs %s but only %s is\n"
                 "available. This is a MEMORY limit, not an engine ceiling: MLA caches\n"
-                "expanded k and v in fp32 across 24 layers, so context costs ~2.37 MB per\n"
-                "position regardless of budget. Shorten the request, or use full\n"
+                "expanded keys and values in fp32. Shorten the request, or use full\n"
                 "recompute (drop --incremental), which carries no KV cache at all.\n",
                 np + gen + 1, kb, ab);
             return 2;
@@ -1467,7 +1588,7 @@ int main(int argc, char **argv)
     }
 
     char b1[32];
-    printf("Kimi K3, pure C, released checkpoint\n");
+    printf("Kimi %s | C\n", c.dsa_topk ? "K3.1 Pro (DSA)" : "K3");
     /* The directory, not a shard count: the index has not been built yet at this point.
      * The count is printed by the "indexed N tensors from M shards" line below, once
      * k3_st_open has actually counted them. */
@@ -1515,8 +1636,8 @@ int main(int argc, char **argv)
      * numbers side by side says exactly what box this needs. */
     {
         const int64_t E64 = c.hidden;
-        const double w_trunk = trunk_dir ? trunk_gb * 1e9 : (double)total;
-        const double w_model = ultra
+        double w_trunk = trunk_dir ? trunk_gb * 1e9 : (double)total;
+        double w_model = ultra
             ? (double)K3_MODEL_STREAM_CHUNK + 2.0 * K3_ST_ALIGN + 3.0 * E64 * 4
             : 2.0 * (double)c.vocab * E64 * 2 + 3.0 * E64 * 4;
         const double w_cache = cache_gb * 1e9;
@@ -1537,12 +1658,31 @@ int main(int argc, char **argv)
         for (int L = 0; L < c.n_layers; L++) if (k3_is_mla(&c, L)) n_mla++;
         const double w_kv = incremental
             ? (double)Tm * n_mla
-              * ((double)c.n_heads * (c.qk_nope + c.v_head) + c.qk_rope) * 4
+              * ((double)c.n_heads * (c.qk_nope + c.v_head) + k3_rp_width(&c)) * 4
             : 0.0;
-        const double need_b = w_trunk + w_model + w_cache + w_state + w_buf + w_kv;
         K3MemAvail mp;
         const double have = mem_available_bytes(&mp);
         if (mp.malformed) return 1;
+        /* Reconcile the launcher's initial estimate with the actual transcript,
+         * including the previous turns, after tokenization and shard indexing. */
+        const double fixed = w_cache + w_state + w_buf + w_kv;
+        if (mp.known && trunk_dir && !strcmp(trunk_dir, "@shards") &&
+            getenv("K31_AUTOFIT") && !strcmp(getenv("K31_AUTOFIT"), "1")) {
+            const double room = have * K3_MEM_ADMIT - fixed - 1.0e9;
+            if (!ultra && room - w_model < 2.5e9) {
+                ultra = 1;
+                w_model = (double)K3_MODEL_STREAM_CHUNK + 2.0 * K3_ST_ALIGN + 3.0 * E64 * 4;
+            }
+            if (room - w_model < 2.5e9) {
+                fprintf(stderr, "Yetersiz RAM. -Token degerini azaltin veya -Yeni ile baslayin.\n");
+                return 1;
+            }
+            if (w_trunk > room - w_model) {
+                trunk_gb = floor((room - w_model) / 1e8) / 10.0;
+                w_trunk = trunk_gb * 1e9;
+            }
+        }
+        const double need_b = w_trunk + w_model + fixed;
 
         char b2[32], b3[32], b4[32], b5[32], b6[32], b7[32], bl[1024];
         human(w_kv, b7, sizeof b7);
@@ -1590,12 +1730,20 @@ int main(int argc, char **argv)
          * and becomes a dial, and unlike quantisation it costs no accuracy, which
          * matters because the K3 report (4.1.4) keeps exactly these tensors in higher
          * precision on purpose. */
-        if (k3_trunk_open(&trunk, trunk_dir, &c, (int64_t)(trunk_gb * 1e9),
-                          trunk_ring) != 0) return 1;
+        const int64_t budget = (int64_t)(trunk_gb * 1e9);
+        int rc = !strcmp(trunk_dir, "@shards")
+            ? k31_open_shards(&trunk, &st, &c, budget, trunk_ring)
+            : k3_trunk_open(&trunk, trunk_dir, &c, budget, trunk_ring);
+        if (rc != 0) return 1;
         if (trunk.n_layers < NL) {
             fprintf(stderr, "packed trunk has %d layers, need %d\n", trunk.n_layers, NL);
             return 1;
         }
+#ifdef K31_CUDA
+        if (getenv("K31_GPU") && !strcmp(getenv("K31_GPU"), "1") &&
+            !k31_cuda_start(&trunk, 9ULL << 30))
+            fprintf(stderr, "CUDA unavailable, continuing on CPU\n");
+#endif
         w.trunk = &trunk;
         w.n_bound = NL;
         printf("trunk streaming enabled from %s in %.1f s\n", trunk_dir, now_s() - t0);
@@ -1725,13 +1873,27 @@ int main(int argc, char **argv)
             w.mla_slot[L] = k3_is_mla(&c, L) ? w.n_mla++ : -1;
         w.kv_cap = Tmax;
         const size_t kvper = (size_t)w.kv_cap * c.n_heads * (c.qk_nope + c.v_head);
-        const size_t rpper = (size_t)w.kv_cap * c.qk_rope;
+        const size_t rpper = (size_t)w.kv_cap * k3_rp_width(&c);
         const double kvb = (double)(kvper + rpper) * w.n_mla * sizeof(float);
         human(kvb, b1, sizeof b1);
         printf("incremental decode: KV cache %s for %d MLA layers at %d positions\n\n",
                b1, w.n_mla, w.kv_cap);
-        w.kvc   = (float *)calloc(kvper * (size_t)w.n_mla, sizeof(float));
-        w.ropec = (float *)calloc(rpper * (size_t)w.n_mla, sizeof(float));
+#if defined(_WIN64)
+        if (chat && w.n_mla > 0) {
+            if (!k31_pages_init(&w.pages, w.n_mla, (size_t)kvpp, (size_t)ropepp) ||
+                !k31_pages_resize(&w.pages, Tmax)) {
+                k31_pages_free(&w.pages);
+                fprintf(stderr, "chat: Windows KV allocation failed\n");
+                return 1;
+            }
+            w.kvc = k31_page_ptr(&w.pages, 0, 0);
+            w.ropec = k31_page_ptr(&w.pages, 1, 0);
+        } else
+#endif
+        {
+            w.kvc   = (float *)calloc(kvper * (size_t)w.n_mla, sizeof(float));
+            w.ropec = (float *)calloc(rpper * (size_t)w.n_mla, sizeof(float));
+        }
         if (!w.kvc || !w.ropec) { fprintf(stderr, "KV cache allocation failed\n"); return 1; }
         memset(ks, 0, kper * (size_t)NL * sizeof(float));
         w.cached = 0;
@@ -1758,11 +1920,17 @@ int main(int argc, char **argv)
                                 top_p, top_k, seed, &w, &c, &cache, NL, &Tmax, &h, &br, ks,
                                 &sc, lg, &seq, outtok, maxb, kper, &pf);
         k3_prefix_free(&pf);
+#if defined(_WIN64)
+        if (w.pages.base) {
+            k31_pages_free(&w.pages);
+            w.kvc = w.ropec = NULL;
+        }
+#endif
         free(w.kvc); free(w.ropec); free(w.mla_slot);
         if (w.trunk) k3_trunk_close(w.trunk);
         k3_cache_free(&cache);
         for (int L = 0; L < w.n_bound; L++) k3_bind_free(&w.lay[L]);
-        free(w.lay); k3_bind_model_free(&w.mb); k3_st_close(&st);
+        free(w.lay); k3_model_stream_free(&w.ms); k3_bind_model_free(&w.mb); k3_st_close(&st);
         free(h); free(br); free(ks); free(sc); free(lg); free(seq); free(outtok);
         free(prompt); k3_chat_history_free(&chat_history);
         if (k3_expert_drops) {
@@ -1824,7 +1992,7 @@ int main(int argc, char **argv)
             dks   = (float *)calloc(kper_f * (size_t)w.n_bound, sizeof(float));
             dsnap = (float *)malloc(kper_f * (size_t)w.n_bound * sizeof(float));
             const size_t kvperd = (size_t)w.kv_cap * c.n_heads * (c.qk_nope + c.v_head);
-            const size_t rpperd = (size_t)w.kv_cap * c.qk_rope;
+            const size_t rpperd = (size_t)w.kv_cap * k3_rp_width(&c);
             dw.kvc   = (float *)calloc(kvperd * (size_t)w.n_mla, sizeof(float));
             dw.ropec = (float *)calloc(rpperd * (size_t)w.n_mla, sizeof(float));
             if (!dw.lay || !dks || !dsnap || !dw.kvc || !dw.ropec) {
@@ -1882,7 +2050,7 @@ int main(int argc, char **argv)
            "STEP", "TOKEN", "SECONDS", "CACHE HIT", "READ GB", "TOK/S");
     printf("--------------------------------------------------------------------\n");
     k3_expert_drops = 0;
-    double t_total = 0.0;
+    double t_total = 0.0, first_step = 0.0;
     /* Per-step cache statistics are reset each iteration so the columns below describe
      * that step alone. The end-of-run summary needs whole-run totals, so accumulate the
      * expert side here; the trunk side is already cumulative. Comparing a cumulative
@@ -2054,6 +2222,7 @@ int main(int argc, char **argv)
             }
         }
         const double dt = now_s() - ts;
+        if (g == 0) first_step = dt;
         t_total += dt;
         const uint64_t req = cache.hits + cache.misses;
         printf("%-6d %-10d %-12.2f %-10.1f %-10.2f %.3f\n", g, nxt, dt,
@@ -2120,11 +2289,17 @@ int main(int argc, char **argv)
      * streamed per token: a partially-decoded multi-byte sequence is not valid UTF-8, so
      * streaming would emit mojibake at every token boundary that splits a codepoint. */
     char *generated_text = NULL;
+    int generated_bytes = 0;
     if (have_tok && nout > 0) {
-        generated_text = (char *)malloc((size_t)nout * 8 + 1);
+        size_t cap = 0;
+        for (int i = 0; i < nout; ++i) {
+            int id = outtok[i];
+            if (id >= 0 && id < tok.n_ids && tok.id2str[id]) cap += strlen(tok.id2str[id]);
+        }
+        if (cap < INT_MAX) generated_text = malloc(cap + 1);
         if (generated_text) {
-            int m = tok_decode(&tok, outtok, nout, generated_text, nout * 8);
-            generated_text[m] = 0;
+            generated_bytes = tok_decode(&tok, outtok, nout, generated_text, (int)cap);
+            generated_text[generated_bytes] = 0;
             printf("\n--- generated text ---\n%s\n----------------------\n\n",
                    generated_text);
         }
@@ -2151,8 +2326,18 @@ int main(int argc, char **argv)
         for (int i = 0; i < nout; i++) fprintf(f, "%s%d", i ? "," : "", outtok[i]);
         fprintf(f, "],\"full_ids\":[");
         for (int i = 0; i < T; i++) fprintf(f, "%s%d", i ? "," : "", seq[i]);
+        fprintf(f, "],\"first_step_seconds\":%.8f,\"decode_seconds_per_token\":%.8f,"
+                   "\"trunk_pinned_layers\":%d,",
+                first_step, nout > 1 ? (t_total - first_step) / (nout - 1) : 0.0,
+                w.trunk ? w.trunk->npin : NL);
+#ifdef K31_CUDA
+        const K31CudaStats gpu = k31_cuda_stats(w.trunk);
+        fprintf(f, "\"cuda_cached_bytes\":%zu,\"cuda_restores\":%zu,"
+                   "\"cuda_gemv\":%zu,\"cuda_disabled\":%s,",
+                gpu.bytes, gpu.restores, gpu.calls, gpu.disabled ? "true" : "false");
+#endif
         fprintf(f,
-                "],\"layers\":%d,\"layers_requested\":%d,\"layers_completed\":%d,"
+                "\"layers\":%d,\"layers_requested\":%d,\"layers_completed\":%d,"
                 "\"expert_drops\":%ld,\"peak_rss_bytes\":%.0f,\"wall_seconds\":%.4f,"
                 "\"seconds_per_token\":%.4f,\"expert_bytes_read\":%llu,"
                 "\"trunk_bytes_read\":%llu,\"embedding_bytes_read\":%llu,"
@@ -2165,7 +2350,7 @@ int main(int argc, char **argv)
                 (unsigned long long)w.ms.embed_bytes_read,
                 (unsigned long long)w.ms.lm_head_bytes_read,
                 w.ultra ? "true" : "false", stopped_at, interrupted ? "true" : "false");
-        json_string(f, generated_text);
+        json_string(f, generated_text, (size_t)generated_bytes);
         fputs("}\n", f);
         if (k3_output_close(f) != 0) {
             fprintf(stderr, "cannot finish writing %s\n", outp);

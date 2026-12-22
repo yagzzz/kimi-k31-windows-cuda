@@ -15,6 +15,31 @@ permissions:
   contents: read
 
 jobs:
+  windows-launcher:
+    name: Windows launcher and CUDA build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        id: compiler
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp
+      - name: Build, extract and test the release without a GPU
+        shell: powershell
+        env:
+          MSYS_ROOT: ${{ steps.compiler.outputs.msys2-location }}
+        run: |
+          $compiler = Join-Path $env:MSYS_ROOT 'ucrt64\bin\gcc.exe'
+          .\tools\package-windows.ps1 -Gcc $compiler
+          Expand-Archive -LiteralPath dist\kimi-k31-windows-x64.zip -DestinationPath dist\verify
+          .\dist\verify\Kimi\Kimi.ps1 -Islem Test -Cpu
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\tests\check-launcher.ps1
+
   # Every test in this job runs WITHOUT model weights. That is deliberate: the checkpoint
   # is 1.56 TB, so correctness has to be verifiable without it or it will not be verified.
   build-and-test:
@@ -26,7 +51,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-22.04]
         cc: [gcc, clang]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install toolchain
         run: |
@@ -68,7 +93,7 @@ jobs:
     name: build + test (macos-15, apple clang)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Install toolchain
         run: |
@@ -116,7 +141,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # MSYS2's MinGW64 environment, not the POSIX-emulation MSYS one: `cc`/`make` must
       # resolve to the native-Windows-target toolchain. See README.md's "macOS, Windows,
@@ -131,7 +156,7 @@ jobs:
       # absent. -static needs the static archive specifically, and the link then fails
       # with "cannot find -lgomp" on a toolchain that otherwise looks complete,
       # confirmed directly rather than assumed.
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: MINGW64
           update: true
@@ -162,8 +187,8 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v7
-      - uses: msys2/setup-msys2@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         with:
           msystem: CLANG64
           update: true
@@ -209,7 +234,7 @@ jobs:
     name: build + test (CMake)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libomp-dev
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
@@ -224,7 +249,7 @@ jobs:
     name: warnings as errors
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libomp-dev
       - name: Build with -Werror
         run: make portable CFLAGS="-O2 -std=gnu99 -Wall -Wextra -Wpointer-arith -Wshadow -Wvla -Wno-unused-parameter -Werror -fopenmp -ffp-contract=off" -j"$(nproc)"
@@ -233,7 +258,7 @@ jobs:
     name: ASan + UBSan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libomp-dev
       # test_cache and test_st are the two that matter most here. SECURITY.md puts the
       # safetensors parser and the streaming cache in scope precisely because they read
@@ -310,8 +335,8 @@ jobs:
     name: tokenizer parity
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - run: pip install --quiet tiktoken==0.13.0
@@ -344,8 +369,8 @@ jobs:
     name: python tools lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: '3.12'
       - run: pip install --quiet ruff==0.16.3
@@ -359,7 +384,7 @@ jobs:
     name: shellcheck
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends shellcheck
       # benchmarks/ is included deliberately. Its scripts run unattended for hours and
       # record whatever they observe as a result, so a quoting or pipefail defect there

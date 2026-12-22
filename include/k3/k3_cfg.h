@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: K3.1 DSA configuration. */
 /* SPDX-License-Identifier: Apache-2.0 */
 /* k3_cfg.h - build a K3Cfg from a config JSON, in either shape, without ever guessing.
  *
@@ -185,6 +186,31 @@ static inline int k3_cfg_load(K3Cfg *c, int *fa, int fa_max, jval *root, const c
         }
         c->n_full_attn = fal->len;
         c->full_attn = fa;
+    }
+
+    jval *dsa = json_get(base, "dsa_config");
+    jval *kind = json_get(root, "model_type");
+    if (dsa || (kind && kind->t == J_STR && !strcmp(kind->str, "kimi_k31"))) {
+        jval *layers = dsa ? json_get(dsa, "dsa_layers") : NULL;
+        if (!layers || layers->t != J_ARR || layers->len != c->n_full_attn) {
+            fprintf(stderr, "k31: missing or inconsistent indexer layer list\n");
+            return 0;
+        }
+        for (int i = 0; i < layers->len; ++i)
+            if (layers->kids[i]->t != J_NUM || layers->kids[i]->num != fa[i]) return 0;
+        const char *names[] = {"index_topk", "index_num_heads", "index_head_dim",
+                               "index_rope_dim", "index_topk_freq"};
+        const int expected[] = {2048, 32, 128, 0, 1};
+        for (int i = 0; i < 5; ++i) {
+            jval *value = json_get(dsa, names[i]);
+            if (!value || value->t != J_NUM || value->num != expected[i]) {
+                fprintf(stderr, "k31: unsupported %s\n", names[i]);
+                return 0;
+            }
+        }
+        jval *norm = json_get(dsa, "index_k_norm_type");
+        if (!norm || norm->t != J_STR || strcmp(norm->str, "layernorm")) return 0;
+        c->dsa_topk = 2048;
     }
 
     if (s.nmissing) {

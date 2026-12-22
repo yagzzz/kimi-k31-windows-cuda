@@ -14,6 +14,10 @@ Makefile text eol=lf
 *.bin   binary
 *.safetensors binary
 *.model binary
+*.cmd text eol=crlf
+model-files.json text eol=lf
+src/core/k31_ptx.inc linguist-generated=true
+tests/fixtures/win93/** linguist-generated=true
 
 # Binary fixtures are read with fread and interpreted as raw tensor bytes. EOL
 # translation on these would corrupt them into a test failure that looks like a kernel

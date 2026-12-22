@@ -5,8 +5,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        Wrong *output* is the most important class of bug here, the engine can produce
-        fluent text from a wrong model. If tokens look off, say so even without a crash.
+        Report unexpected output even if the process exited normally. Remove personal
+        paths, secrets and transcripts from logs before attaching them.
+  - type: input
+    id: acceleration
+    attributes:
+      label: GPU, driver version and CPU-only test result
+      placeholder: "RTX 3060 12 GB, driver version, Test -Cpu passed"
   - type: textarea
     id: what
     attributes:

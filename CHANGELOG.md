@@ -5,6 +5,15 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Windows CUDA preview
+
+- Added a direct shard reader and K3.1 sparse attention for the pinned MXFP4 layout.
+- Added a Windows x64 launcher, a CPU-only switch and a CUDA driver backend for selected BF16 projections.
+- Added fixed-address chat cache growth, SHA-256 verification and a paired benchmark with numerical checks.
+- Added an offline 93-layer synthetic test, CMake support and a Windows release packager.
+
+The entries below describe the upstream CPU engine.
+
 ### Fixed
 
 - **The README matches 2.0.0 again.** The exit code 3 row covers every output file, the

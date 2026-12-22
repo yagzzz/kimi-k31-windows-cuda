@@ -1,3 +1,4 @@
+/* Modified for the local Kimi K3.1 Windows build: direct shard descriptors and offsets. */
 /* k3_trunk.h - stream the resident trunk, so RAM becomes a dial instead of a floor.
  *
  * WHY STREAM THE TRUNK AT ALL
@@ -84,6 +85,9 @@ typedef struct {
 } K3TrunkTensor;
 
 typedef struct {
+    int source_fd;         /* borrowed from K3St for direct shard streaming */
+    int buffered_fd;       /* fallback for a rejected direct read */
+    int64_t payload_end;   /* final aligned read may straddle EOF */
     int64_t  file_off;     /* offset in trunk.bin */
     int64_t  nbytes;
     K3TrunkTensor *t;
@@ -148,6 +152,8 @@ typedef struct {
  * (0 selects the default of 2); it is a request, and the budget wins. Returns 0. */
 int  k3_trunk_open(K3Trunk *tr, const char *dir, const K3Cfg *c, int64_t budget_bytes,
                    int ring_want);
+int k31_open_shards(K3Trunk *tr, const K3St *st, const K3Cfg *c,
+                    int64_t budget_bytes, int ring_want);
 void k3_trunk_close(K3Trunk *tr);
 
 /* Make layer L resident and hand back the start of its run. The pointer stays valid
