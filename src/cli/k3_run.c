@@ -574,7 +574,7 @@ static int forward(Weights *w, const K3Cfg *c, K3Cache *cache, const int *ids, i
 #ifdef _WIN32
         if (report && now_s() >= next_report) {
             char title[150];
-            snprintf(title, sizeof title, "Kimi K3.1 | %d token | Katman %d/%d",
+            snprintf(title, sizeof title, "Kimi K3.1 | %d token | Layer %d/%d",
                      w->cached + T, L + 1, w->n_bound);
             SetConsoleTitleA(title);
             next_report = now_s() + 1.0;
@@ -878,7 +878,7 @@ static int chat_run(Tok *tok, const K3ChatTemplate *tmpl, K3ChatHistory *history
         K31Console stream = {0};
         int live = getenv("K31_LIVE") && !strcmp(getenv("K31_LIVE"), "1");
         if (live) {
-            printf("%s", opts->thinking ? "Dusunme> " : "Kimi> ");
+            printf("%s", opts->thinking ? "Thinking> " : "Kimi> ");
             fflush(stdout);
         }
         while (nraw < gen) {

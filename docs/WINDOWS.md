@@ -5,8 +5,8 @@ Run from a fresh checkout. Keep all model files and personal configuration outsi
 ## No checkpoint required
 
 ```powershell
-.\Derle.ps1 -Tests
-.\Kimi.ps1 -Islem Test -Cpu
+.\Build.ps1 -Tests
+.\Kimi.ps1 -Action Test -Cpu
 .\tests\check-launcher.ps1
 cmake -S . -B build -G Ninja -DK31_CUDA=ON
 cmake --build build --parallel 4
@@ -15,7 +15,7 @@ ctest --test-dir build --output-on-failure
 
 The CMake test registration depends on the Python interpreter. Pass its absolute path with `-DK3_PYTHON:FILEPATH=...` if discovery selects a Windows Store alias. Some upstream Python tests are POSIX-only. CTest can report a successful Python process even when the Python suite skips individual cases. The chat template and tokenizer tests require `K3_TOK_FILES` to point at a directory with the pinned tokenizer.
 
-On a compatible NVIDIA machine, run `.\Kimi.ps1 -Islem Test` and `.\bin\test_k31.exe --kv-stress`. The first command must exercise real CUDA kernels. The second checks all 24 attention layers at 768 and 896 positions. It temporarily commits about 2.13 GB. The Windows cache test checks both preservation and decommit.
+On a compatible NVIDIA machine, run `.\Kimi.ps1 -Action Test` and `.\bin\test_k31.exe --kv-stress`. The first command must exercise real CUDA kernels. The second checks all 24 attention layers at 768 and 896 positions. It temporarily commits about 2.13 GB. The Windows cache test checks both preservation and decommit.
 
 ## With the tokenizer
 
@@ -29,7 +29,7 @@ The chat regression uses the real tokenizer, a synthetic 93-layer model and a se
 
 ## With the full checkpoint
 
-Run `Dogrula`, then `Karsilastir`. Keep the two benchmark JSON files and note the SSD, driver, free memory, build revision and thread count. Report the first step and steady decode separately. Repeat in both orders using `Olc` with and without `-Cpu` before drawing performance conclusions. Review a fresh and a resumed conversation manually. A partial tensor sample cannot establish end-to-end quality.
+Run `Verify`, then `Compare`. Keep the two benchmark JSON files and note the SSD, driver, free memory, build revision and thread count. Report the first step and steady decode separately. Repeat in both orders using `Benchmark` with and without `-Cpu` before drawing performance conclusions. Review a fresh and a resumed conversation manually. A partial tensor sample cannot establish end-to-end quality.
 
 ## Package
 

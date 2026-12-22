@@ -36,7 +36,7 @@ jobs:
           $compiler = Join-Path $env:MSYS_ROOT 'ucrt64\bin\gcc.exe'
           .\tools\package-windows.ps1 -Gcc $compiler
           Expand-Archive -LiteralPath dist\kimi-k31-windows-x64.zip -DestinationPath dist\verify
-          .\dist\verify\Kimi\Kimi.ps1 -Islem Test -Cpu
+          .\dist\verify\Kimi\Kimi.ps1 -Action Test -Cpu
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\tests\check-launcher.ps1
 

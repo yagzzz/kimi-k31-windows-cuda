@@ -21,19 +21,21 @@ The launcher resumes interrupted downloads and verifies each file against a pinn
 ## Start with the offline test
 
 1. Download `kimi-k31-windows-x64.zip` and its `.sha256` file from [Releases](https://github.com/yagzzz/kimi-k31-windows-cuda/releases). Check the ZIP with `Get-FileHash .\kimi-k31-windows-x64.zip -Algorithm SHA256`. Extract the entire folder to a writable location.
-2. Open **Baslat.cmd** and choose **1**. The terminal menu is in Turkish. The test uses synthetic weights and makes no network requests.
+2. Open **Start.cmd** and choose **1**. The test uses synthetic weights and makes no network requests.
 3. Look for `PASS` on the last line. A CUDA test failure is reported separately. The CPU tests can still run.
 
 The Windows package needs no Python, WSL or CUDA Toolkit. For a source checkout, install MinGW-w64 GCC with POSIX threads and OpenMP. Open the launcher with GCC on PATH or [build manually](#build-from-source).
 
 | Menu | PowerShell action | What it does |
 | --- | --- | --- |
+| | `Status` | Show memory, disk space and file sizes without downloading anything (default) |
+| | `Menu` | Open the interactive menu |
 | 1 | `Test` | Test CPU, CUDA, attention, cache growth and streamed decoding |
-| 2 | `Indir` | Download or resume the pinned checkpoint |
-| 3 | `Dogrula` | Recompute every SHA-256 and check tensor bindings |
-| 4 | `Sohbet` | Open a text conversation |
-| 5 | `Olc` | Time one three-token run |
-| 6 | `Karsilastir` | Compare CPU and hybrid runs with the same prompt |
+| 2 | `Download` | Download or resume the pinned checkpoint |
+| 3 | `Verify` | Recompute every SHA-256 and check tensor bindings |
+| 4 | `Chat` | Open a text conversation |
+| 5 | `Benchmark` | Time one three-token run |
+| 6 | `Compare` | Compare CPU and hybrid runs with the same prompt |
 | 0 | | Exit |
 
 ## Before downloading
@@ -47,19 +49,23 @@ The launcher targets [OBLITERATUS/Kimi-K3.1-Pro-OBLITERATED](https://huggingface
 | GPU | Optional. Embedded PTX targets compute capability 8.6. Hardware tests ran on a 12 GB RTX 3060. |
 | Storage | Reads directly from the original contiguous weight ranges. No separate packed trunk is needed. |
 
-Run these from the extracted folder. Replace the example drive with your own. Only `Indir` downloads weights.
+Run these from the extracted folder. Replace the example drive with your own. Only `Download` downloads weights.
 
 ```powershell
-.\Kimi.ps1 -Islem Durum
-.\Kimi.ps1 -Islem Test -Cpu
-.\Kimi.ps1 -Islem Indir -Model E:\Kimi31
-.\Kimi.ps1 -Islem Karsilastir
-.\Kimi.ps1 -Islem Sohbet -Dusunme none -Token 128
+.\Kimi.ps1 -Action Status
+.\Kimi.ps1 -Action Test
+.\Kimi.ps1 -Action Test -Cpu
+.\Kimi.ps1 -Action Download -Model E:\Kimi31
+.\Kimi.ps1 -Action Benchmark
+.\Kimi.ps1 -Action Compare
+.\Kimi.ps1 -Action Chat -Thinking none -Token 128
 ```
 
-Already have the checkpoint? Run `.\Kimi.ps1 -Islem Dogrula -Model E:\Kimi31` instead of downloading. Reuse the same directory to resume interrupted downloads. The launcher remembers the path after validation.
+Already have the checkpoint? Run `.\Kimi.ps1 -Action Verify -Model E:\Kimi31` instead of downloading. Reuse the same directory to resume interrupted downloads. The launcher remembers the path after validation.
 
-Use `-Threads 8` to override automatic thread selection or `-Cpu` to disable CUDA. In chat, `/exit` quits and `/reset` clears history. Start with `-Yeni` to archive the last transcript. History is plaintext in the model folder.
+The launcher accepts `-Thinking none|low|high|max` (default `high`) and `-Token 1` through `-Token 4096` (default 768). Previous Turkish command names remain valid.
+
+Use `-Threads 8` to override automatic thread selection or `-Cpu` to disable CUDA. In chat, `/exit` quits and `/reset` clears history. Start with `-NewChat` to archive the last transcript. History is plaintext in the model folder.
 
 ## What the GPU does
 
@@ -72,8 +78,8 @@ For the pinned layout, each decode step uses about 109 GB of shared layer data a
 ## Build from source
 
 ```powershell
-.\Derle.ps1 -Gcc C:\mingw64\bin\gcc.exe -Tests
-.\Kimi.ps1 -Islem Test
+.\Build.ps1 -Gcc C:\mingw64\bin\gcc.exe -Tests
+.\Kimi.ps1 -Action Test
 .\bin\test_k31.exe --kv-stress
 ```
 

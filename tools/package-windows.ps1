@@ -10,9 +10,9 @@ $zip = Join-Path $dest 'kimi-k31-windows-x64.zip'
 if ((Test-Path -LiteralPath $zip) -or (Test-Path -LiteralPath "$zip.sha256")) {
     throw "Choose an empty output directory. A package already exists at $zip"
 }
-& "$root/Derle.ps1" -Gcc $Gcc
+& "$root/Build.ps1" -Gcc $Gcc
 $files = @(
-    'Baslat.cmd','Kimi.ps1','model-files.json','KULLANIM.md','README.md','LICENSE','NOTICE','SECURITY.md',
+    'Start.cmd','Baslat.cmd','Kimi.ps1','model-files.json','KULLANIM.md','README.md','LICENSE','NOTICE','SECURITY.md',
     'bin/kimi.exe','bin/k3_model.exe','bin/test_k31.exe','docs/WINDOWS.md','src/core/k31.cu',
     'tests/fixtures/tiny_k3.bin','tests/fixtures/tiny_k3.json','tests/fixtures/ref_k3.json',
     'tests/fixtures/win93/config.json'
